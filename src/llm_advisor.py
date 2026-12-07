@@ -14,11 +14,13 @@ from src.risk_engine import PortfolioSummary
 DEFAULT_HF_MODEL = "meta-llama/Llama-3.1-8B-Instruct"
 HF_ROUTER_MODELS = [
     "meta-llama/Llama-3.1-8B-Instruct",
-    "meta-llama/Llama-3.3-70B-Instruct",
-    "Qwen/Qwen2.5-72B-Instruct",
-    "Qwen/Qwen2.5-7B-Instruct",
+    "Qwen/Qwen3.5-9B",
+    "google/gemma-4-26B-A4B-it",
+    "openai/gpt-oss-20b",
 ]
 HF_ROUTER_URL = "https://router.huggingface.co/v1/chat/completions"
+GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
+DEFAULT_GROQ_MODEL = "llama-3.1-8b-instant"
 
 
 @dataclass
@@ -30,7 +32,15 @@ class AdvisorResponse:
 
 def resolve_hf_token(secrets_obj: object | None = None) -> str | None:
     """Look up HF_TOKEN or HUGGINGFACEHUB_API_TOKEN from Streamlit secrets or env."""
-    candidate_keys = ("HF_TOKEN", "HUGGINGFACEHUB_API_TOKEN", "HF_API_TOKEN")
+    return _resolve_secret(("HF_TOKEN", "HUGGINGFACEHUB_API_TOKEN", "HF_API_TOKEN"), secrets_obj)
+
+
+def resolve_groq_token(secrets_obj: object | None = None) -> str | None:
+    """Look up optional GROQ_API_KEY from Streamlit secrets or env."""
+    return _resolve_secret(("GROQ_API_KEY",), secrets_obj)
+
+
+def _resolve_secret(candidate_keys: tuple[str, ...], secrets_obj: object | None = None) -> str | None:
     if secrets_obj is not None:
         for key in candidate_keys:
             try:
@@ -144,16 +154,17 @@ def get_ai_recommendations(
     hf_token: str | None = None,
     model_id: str = DEFAULT_HF_MODEL,
     user_question: str | None = None,
+    groq_token: str | None = None,
 ) -> AdvisorResponse:
-    """Query Hugging Face Inference API if token is available, else use rule-based fallback."""
+    """Query Groq or Hugging Face Router API if configured, else use rule-based fallback."""
     context = build_portfolio_context(summary, seg_df, role, pd_cutoff, pd_shock_pct, lgd_shock_pct)
     seg_table_md = seg_df.head(5).to_string(index=False) if not seg_df.empty else "No segments"
 
-    if not hf_token:
+    if not hf_token and not groq_token:
         return AdvisorResponse(
             content=generate_rule_based_advice(summary, seg_df, role, pd_cutoff, user_question),
             engine_used="Rule-Based Risk Engine (Fallback)",
-            fallback_reason="No HF_TOKEN configured in Secrets/env.",
+            fallback_reason="No HF_TOKEN or GROQ_API_KEY configured in Secrets/env.",
         )
 
     prompt = (
@@ -170,19 +181,15 @@ def get_ai_recommendations(
         "Keep it under 220 words."
     )
 
-    candidates = [model_id] + [m for m in HF_ROUTER_MODELS if m != model_id]
-    last_error = "No compatible Hugging Face inference provider responded."
+    last_error = "No compatible LLM inference provider responded."
 
-    for candidate in candidates:
+    if groq_token:
         try:
             resp = requests.post(
-                HF_ROUTER_URL,
-                headers={
-                    "Authorization": f"Bearer {hf_token}",
-                    "Content-Type": "application/json",
-                },
+                GROQ_API_URL,
+                headers={"Authorization": f"Bearer {groq_token}", "Content-Type": "application/json"},
                 json={
-                    "model": candidate,
+                    "model": DEFAULT_GROQ_MODEL,
                     "messages": [{"role": "user", "content": prompt}],
                     "max_tokens": 420,
                     "temperature": 0.25,
@@ -190,29 +197,62 @@ def get_ai_recommendations(
                 timeout=20,
             )
             if resp.status_code == 200:
-                payload = resp.json()
-                text = payload["choices"][0]["message"]["content"]
+                text = resp.json()["choices"][0]["message"]["content"]
                 if text and text.strip():
                     return AdvisorResponse(
                         content=text.strip(),
-                        engine_used=f"Hugging Face LLM ({candidate})",
+                        engine_used=f"Groq LLM ({DEFAULT_GROQ_MODEL})",
                     )
-                last_error = f"Empty response from {candidate}."
-                continue
-
-            err_detail = resp.text
-            try:
-                err_json = resp.json()
-                err_detail = err_json.get("error", {}).get("message") or err_json.get("message") or resp.text
-            except Exception:
-                pass
-            last_error = f"HTTP {resp.status_code} ({candidate}): {err_detail}"
-
-            # Stop retrying other models if token itself is invalid/unauthorized
-            if resp.status_code in (401, 403):
-                break
+            last_error = f"Groq HTTP {resp.status_code}: {resp.text[:200]}"
         except Exception as exc:
-            last_error = f"{type(exc).__name__} ({candidate}): {exc}"
+            last_error = f"Groq {type(exc).__name__}: {exc}"
+
+    if hf_token:
+        candidates = [model_id] + [m for m in HF_ROUTER_MODELS if m != model_id]
+        for candidate in candidates:
+            try:
+                resp = requests.post(
+                    HF_ROUTER_URL,
+                    headers={
+                        "Authorization": f"Bearer {hf_token}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "model": candidate,
+                        "messages": [{"role": "user", "content": prompt}],
+                        "max_tokens": 420,
+                        "temperature": 0.25,
+                    },
+                    timeout=20,
+                )
+                if resp.status_code == 200:
+                    payload = resp.json()
+                    text = payload["choices"][0]["message"]["content"]
+                    if text and text.strip():
+                        return AdvisorResponse(
+                            content=text.strip(),
+                            engine_used=f"Hugging Face LLM ({candidate})",
+                        )
+                    last_error = f"Empty response from {candidate}."
+                    continue
+
+                err_detail = resp.text
+                try:
+                    err_json = resp.json()
+                    err_obj = err_json.get("error", err_json)
+                    if isinstance(err_obj, dict):
+                        err_detail = err_obj.get("message") or str(err_obj)
+                    else:
+                        err_detail = str(err_obj)
+                except Exception:
+                    pass
+                last_error = f"HTTP {resp.status_code} ({candidate}): {err_detail}"
+
+                # Stop retrying other models if token auth or billing credits failed
+                if resp.status_code in (401, 402, 403):
+                    break
+            except Exception as exc:
+                last_error = f"{type(exc).__name__} ({candidate}): {exc}"
 
     return AdvisorResponse(
         content=generate_rule_based_advice(summary, seg_df, role, pd_cutoff, user_question),

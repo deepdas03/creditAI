@@ -21,7 +21,7 @@ from src.charts import (
     plot_segment_ecl,
 )
 from src.data_loader import normalize_and_validate_dataframe, read_uploaded_file
-from src.llm_advisor import DEFAULT_HF_MODEL, get_ai_recommendations, resolve_hf_token
+from src.llm_advisor import DEFAULT_HF_MODEL, get_ai_recommendations, resolve_groq_token, resolve_hf_token
 from src.risk_engine import (
     apply_ecl_and_stress,
     compute_ecl_threshold_curve,
@@ -350,10 +350,11 @@ def _render_assistant_page(
 ) -> None:
     st.subheader(f"AI Risk & Pricing Assistant ({role} View)")
     hf_token = resolve_hf_token(st.secrets)
-    if hf_token:
-        st.success("Hugging Face token detected — live LLM inference enabled (with rule-based fallback).")
+    groq_token = resolve_groq_token(st.secrets)
+    if groq_token or hf_token:
+        st.success("Live LLM API key detected — generating AI insights (with automatic rule-based fallback).")
     else:
-        st.info("No `HF_TOKEN` detected in Secrets/environment — running in deterministic **Rule-Based Risk Engine** mode.")
+        st.info("No `HF_TOKEN` or `GROQ_API_KEY` detected in Secrets/environment — running in deterministic **Rule-Based Risk Engine** mode.")
 
     user_question = st.text_input(
         "Optional question about the current portfolio",
@@ -376,13 +377,14 @@ def _render_assistant_page(
                 hf_token=hf_token,
                 model_id=model_id.strip() or DEFAULT_HF_MODEL,
                 user_question=user_question,
+                groq_token=groq_token,
             )
             st.session_state["ai_advice"] = resp
 
     advice = st.session_state["ai_advice"]
     if advice is not None:
         st.caption(f"Engine: **{advice.engine_used}**")
-        if advice.fallback_reason and hf_token:
+        if advice.fallback_reason and (hf_token or groq_token):
             st.warning(f"Fell back to rule-based analytics: {advice.fallback_reason}")
         st.markdown(advice.content)
 
