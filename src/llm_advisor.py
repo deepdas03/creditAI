@@ -6,16 +6,19 @@ import os
 from dataclasses import dataclass
 
 import pandas as pd
+import requests
 
 from src.risk_engine import PortfolioSummary
 
-try:
-    from huggingface_hub import InferenceClient
-except Exception:  # pragma: no cover
-    InferenceClient = None  # type: ignore[assignment]
 
-
-DEFAULT_HF_MODEL = "Qwen/Qwen2.5-7B-Instruct"
+DEFAULT_HF_MODEL = "meta-llama/Llama-3.1-8B-Instruct"
+HF_ROUTER_MODELS = [
+    "meta-llama/Llama-3.1-8B-Instruct",
+    "meta-llama/Llama-3.3-70B-Instruct",
+    "Qwen/Qwen2.5-72B-Instruct",
+    "Qwen/Qwen2.5-7B-Instruct",
+]
+HF_ROUTER_URL = "https://router.huggingface.co/v1/chat/completions"
 
 
 @dataclass
@@ -146,12 +149,11 @@ def get_ai_recommendations(
     context = build_portfolio_context(summary, seg_df, role, pd_cutoff, pd_shock_pct, lgd_shock_pct)
     seg_table_md = seg_df.head(5).to_string(index=False) if not seg_df.empty else "No segments"
 
-    if not hf_token or InferenceClient is None:
-        reason = "No HF_TOKEN configured in Secrets/env." if not hf_token else "huggingface_hub client unavailable."
+    if not hf_token:
         return AdvisorResponse(
             content=generate_rule_based_advice(summary, seg_df, role, pd_cutoff, user_question),
             engine_used="Rule-Based Risk Engine (Fallback)",
-            fallback_reason=reason,
+            fallback_reason="No HF_TOKEN configured in Secrets/env.",
         )
 
     prompt = (
@@ -168,23 +170,52 @@ def get_ai_recommendations(
         "Keep it under 220 words."
     )
 
-    try:
-        client = InferenceClient(model=model_id, token=hf_token, timeout=20.0)
-        completion = client.chat_completion(
-            messages=[{"role": "user", "content": prompt}],
-            max_tokens=420,
-            temperature=0.25,
-        )
-        text = completion.choices[0].message.content
-        if text and text.strip():
-            return AdvisorResponse(
-                content=text.strip(),
-                engine_used=f"Hugging Face LLM ({model_id})",
+    candidates = [model_id] + [m for m in HF_ROUTER_MODELS if m != model_id]
+    last_error = "No compatible Hugging Face inference provider responded."
+
+    for candidate in candidates:
+        try:
+            resp = requests.post(
+                HF_ROUTER_URL,
+                headers={
+                    "Authorization": f"Bearer {hf_token}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": candidate,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "max_tokens": 420,
+                    "temperature": 0.25,
+                },
+                timeout=20,
             )
-        raise RuntimeError("Empty response received from Hugging Face model.")
-    except Exception as exc:
-        return AdvisorResponse(
-            content=generate_rule_based_advice(summary, seg_df, role, pd_cutoff, user_question),
-            engine_used="Rule-Based Risk Engine (Fallback)",
-            fallback_reason=f"HF API unavailable ({type(exc).__name__}: {exc})",
-        )
+            if resp.status_code == 200:
+                payload = resp.json()
+                text = payload["choices"][0]["message"]["content"]
+                if text and text.strip():
+                    return AdvisorResponse(
+                        content=text.strip(),
+                        engine_used=f"Hugging Face LLM ({candidate})",
+                    )
+                last_error = f"Empty response from {candidate}."
+                continue
+
+            err_detail = resp.text
+            try:
+                err_json = resp.json()
+                err_detail = err_json.get("error", {}).get("message") or err_json.get("message") or resp.text
+            except Exception:
+                pass
+            last_error = f"HTTP {resp.status_code} ({candidate}): {err_detail}"
+
+            # Stop retrying other models if token itself is invalid/unauthorized
+            if resp.status_code in (401, 403):
+                break
+        except Exception as exc:
+            last_error = f"{type(exc).__name__} ({candidate}): {exc}"
+
+    return AdvisorResponse(
+        content=generate_rule_based_advice(summary, seg_df, role, pd_cutoff, user_question),
+        engine_used="Rule-Based Risk Engine (Fallback)",
+        fallback_reason=last_error,
+    )
